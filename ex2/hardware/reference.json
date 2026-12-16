@@ -1,0 +1,7 @@
+{
+ "scope":"EX2.0 reference inputs, decimal SI except KiB. null=unverified",
+ "W1":{"pe":900000,"sram_bytes_per_pe":49152,"simd_bf16":8,"sram_Bps":21000000000000000,"fabric_bitps":214000000000000000,"ai_peak_Fps":125000000000000000,"topology":"2D mesh","clock_Hz":null,"dense_bf16_Fps":null,"link_Bps_one_way":null,"hop_ns":null,"external_Bps":null,"sources":["W","P","F","A"]},
+ "G1":{"name":"H100 SXM 80GB","sm":132,"hbm_bytes":80000000000,"l2_bytes":50000000,"hbm_Bps":3350000000000,"sparse_bf16_Fps":1979000000000000,"nvlink_bidirectional_Bps":900000000000,"kernel_launch_ns":null,"sources":["G","H"]},
+ "model":{"resident_params":8783251968,"bytes_per_value":2,"sources":["M"]},
+ "design":{"cards":[1,2,4,8],"wsub_edges":[8,16,32,64,128],"usable_fraction":[0.5,0.6,0.75,1.0],"batch":[1,8,32],"context":[512,2048],"probe_sram":36864}
+}

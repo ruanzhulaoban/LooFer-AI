@@ -1,0 +1,12 @@
+{
+  "model": {
+    "model_dim": 256, "num_heads": 8, "head_dim": 32, "num_kv_heads": 2,
+    "rope_head_dim": 32, "vocab_size": 4096, "expert_inter_dim": 512,
+    "num_experts": 6, "num_activated_experts": 3,
+    "huginn_prelude_layers": 1, "huginn_recurrent_layers": 2,
+    "huginn_coda_layers": 1, "loop_times": 3
+  },
+  "grid": 8, "cores": [0, 2, 5], "partition": "layer", "sram_bytes": 16777216,
+  "weight_start": 4194304, "tile_bytes": 524288, "retain": true,
+  "scheduler": "shortest", "expert_cycle": [[0,1,2],[1,3,5]]
+}
