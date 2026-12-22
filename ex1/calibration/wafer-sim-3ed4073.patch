@@ -1,0 +1,353 @@
+diff --git a/llm/src/monitor/config_helper_core.cpp b/llm/src/monitor/config_helper_core.cpp
+index 8a22441..f83341f 100644
+--- a/llm/src/monitor/config_helper_core.cpp
++++ b/llm/src/monitor/config_helper_core.cpp
+@@ -1,3 +1,5 @@
++#include <stdexcept>
++#include <cstdlib>
+ #include "nlohmann/json.hpp"
+ #include <SFML/Graphics.hpp>
+ #include <algorithm>
+@@ -264,7 +266,10 @@ void config_helper_core::fill_queue_config(queue<Msg> *q) {
+         vector<Stage> batchInfo;
+         for (int i = 0; i < batch_size; i++)
+             batchInfo.emplace_back(i + 1, PREFILL, seq_len);
+-        PrimBase *set_batch = new Set_batch(batchInfo, pipeline);
++        // Depth recurrence keeps the current sequence length across passes.
++        const char *depth = std::getenv("WAFER_DEPTH_LOOP");
++        const bool fixed_depth = depth && std::string(depth) == "1";
++        PrimBase *set_batch = new Set_batch(batchInfo, fixed_depth ? 0 : pipeline);
+ 
+         // 主循环，将pipeline视为一种循环
+         for (int j = 0; j < pipeline; j++) {
+@@ -332,6 +337,15 @@ void config_helper_core::generate_prims(int i) {
+             if ((loopout && ca.loopout == FALSE) ||
+                 (!loopout && ca.loopout == TRUE))
+                 continue;
++            // The intermediate instruction list is unused for a single pass.
++            if (ca.dest == c->id && (loopout || c->loop > 1)) {
++                throw std::invalid_argument(
++                    "WAFER_SELF_SEND: core " + std::to_string(c->id) +
++                    " -> core " + std::to_string(ca.dest) +
++                    ", tag=" + std::to_string(ca.tag) +
++                    ". NoC self-send cannot complete RECV_ACK. Use local SRAM "
++                    "between unrolled primitives or route to a different core.");
++            }
+             prims.push_back(
+                 new Send_prim(SEND_TYPE::SEND_REQ, ca.dest, ca.tag));
+             prims.push_back(new Recv_prim(RECV_TYPE::RECV_ACK));
+diff --git a/llm/src/prims/base/npu_base.cpp b/llm/src/prims/base/npu_base.cpp
+index bed7130..c943c0f 100644
+--- a/llm/src/prims/base/npu_base.cpp
++++ b/llm/src/prims/base/npu_base.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <iostream>
+ #include "prims/base.h"
+ #include "utils/config_utils.h"
+ #include "utils/memory_utils.h"
+@@ -215,6 +217,7 @@ int NpuBase::taskCoreDefault(TaskCoreContext &context) {
+     {
+         // 自定义task
+         taskCore(context, prefix, dram_time, exu_flops, sfu_flops, vec_flops);
++        if (std::getenv("WAFER_EX13") && name=="matmul_forward_moe") std::cout << "X13 OPS " << context.cid << " " << exu_flops << std::endl;
+ 
+         // 删除标签
+         for (int i = 0; i < data_size_input.size(); i++) {
+@@ -500,6 +503,7 @@ void NpuBase::checkStaticData(TaskCoreContext &context, uint64_t &dram_time,
+ 
+     AddrPosKey sc_key;
+     int flag = prim_context->sram_pos_locator_->findPair(label_name, sc_key);
++    if (std::getenv("WAFER_EX13") && name=="matmul_forward_moe") std::cout << "X13 MEM " << context.cid << " " << label_name << " " << label_global_addr << " " << data_byte*data_size_label << " " << flag << std::endl;
+     if (flag == -1) {
+         LOG_DEBUG(MEMORY)
+             << name << " of Core " << context.cid
+@@ -688,4 +692,4 @@ void NpuBase::writeOutputData(TaskCoreContext &context, uint64_t exu_flops,
+ #endif
+ }
+ 
+-void NpuBase::printSelf() {}
+\ No newline at end of file
++void NpuBase::printSelf() {}
+diff --git a/llm/src/prims/moe_prims/load_expert.cpp b/llm/src/prims/moe_prims/load_expert.cpp
+index 590187a..16020d6 100644
+--- a/llm/src/prims/moe_prims/load_expert.cpp
++++ b/llm/src/prims/moe_prims/load_expert.cpp
+@@ -1,3 +1,4 @@
++#include <stdexcept>
+ #include "prims/moe_prims.h"
+ #include "utils/memory_utils.h"
+ #include "utils/prim_utils.h"
+@@ -10,7 +11,7 @@ void load_expert::initialize() {
+     data_size_input = {0};
+     data_chunk = {{"output", 0}};
+ 
+-    for (int i = 1; i <= p["E_N"]; i++) {
++    for (int i = 0; i < p["E_N"]; i++) {
+         for (int j = 1; j <= 3; j++) {
+             data_chunk.push_back({"weight_" + to_string(j) + "_" + to_string(i),
+                                   p["C"] * p["OC"]});
+@@ -24,6 +25,7 @@ void load_expert::taskCore(TaskCoreContext &context, string prim_name,
+                            u_int64_t &dram_time, u_int64_t &exu_ops,
+                            u_int64_t &sfu_ops, u_int64_t &vec_ops) {
+     auto &p = param_value;
++    if (p["E_N"] <= 0) throw std::invalid_argument("Invalid expert count");
+     int exp_1;
+ 
+     if (p["strategy"] == MOE_LOAD_STRATEGY_NONE) {
+@@ -35,7 +37,7 @@ void load_expert::taskCore(TaskCoreContext &context, string prim_name,
+     if (p["strategy"] == MOE_LOAD_STRATEGY_HOT) {
+         exp_1 = 0;
+         int max_cnt = -1;
+-        for (int i = 0; i < prim_context->selected_experts_.size(); i++) {
++        for (int i = 0; i < p["E_N"] && size_t(i) < prim_context->selected_freq_.size(); i++) {
+             int cnt = prim_context->selected_freq_[i];
+             if (cnt > max_cnt) {
+                 max_cnt = cnt;
+@@ -48,6 +50,9 @@ void load_expert::taskCore(TaskCoreContext &context, string prim_name,
+         exp_1 = rand() % p["E_N"];
+     }
+ 
++    else throw std::invalid_argument("Unknown prefetch strategy");
++    if (MAX_SPLIT_NUM < 4)
++        throw std::invalid_argument("Missing expert prefetch labels");
+     prim_context->prefetched_experts_.clear();
+     prim_context->prefetched_experts_.push_back(exp_1);
+ 
+@@ -57,14 +62,14 @@ void load_expert::taskCore(TaskCoreContext &context, string prim_name,
+             context, dram_time,
+             data_chunk_addr["weight_" + to_string(i) + "_" + to_string(exp_1)],
+             GetFromPairedVector(data_chunk, "weight_" + to_string(i) + "_" +
+-                                                to_string(exp_1)),
++                                                to_string(exp_1)) / data_byte,
+             prim_context->datapass_label_->indata[i] + "_weight_" +
+                 to_string(exp_1));
+         checkStaticData(
+             context, dram_time,
+             data_chunk_addr["bias_" + to_string(i) + "_" + to_string(exp_1)],
+             GetFromPairedVector(data_chunk, "bias_" + to_string(i) + "_" +
+-                                                to_string(exp_1)),
++                                                to_string(exp_1)) / data_byte,
+             prim_context->datapass_label_->indata[i] + "_bias_" +
+                 to_string(exp_1));
+     }
+diff --git a/llm/src/prims/moe_prims/matmul_forward_moe.cpp b/llm/src/prims/moe_prims/matmul_forward_moe.cpp
+index 323eddb..dd96bb1 100644
+--- a/llm/src/prims/moe_prims/matmul_forward_moe.cpp
++++ b/llm/src/prims/moe_prims/matmul_forward_moe.cpp
+@@ -1,3 +1,4 @@
++#include "prims/moe_trace.h"
+ #include "prims/moe_prims.h"
+ #include "utils/memory_utils.h"
+ #include "utils/prim_utils.h"
+@@ -25,106 +26,47 @@ void matmul_forward_moe::taskCore(TaskCoreContext &context, string prim_name,
+     auto &p = param_value;
+     auto &selected_experts = prim_context->selected_experts_;
+     auto &selected_freq = prim_context->selected_freq_;
+-    auto &prefetched_experts = prim_context->prefetched_experts_;
+-
+-    // 判断是否需要重选专家
+-    if (p["need_choose"]) {
+-        selected_experts.clear();
+-
+-        LOG_DEBUG(PRIM) << name << " of Core " << prim_context->cid
+-                        << " Selecting experts...";
+-
+-        bool exp_flag[p["E_N"]];
+-        for (auto &b : exp_flag)
+-            b = false;
+-
+-        for (auto e : selected_experts)
+-            exp_flag[e] = true;
+-
+-        for (auto &e : selected_experts) {
+-            if (RandResult(50))
+-                continue; // 50%概率不重选
+-
+-            exp_flag[e] = false;
+-            do {
+-                e = rand() % p["E_N"];
+-            } while (exp_flag[e]);
+-            exp_flag[e] = true;
+-        }
+-
+-        for (int i = selected_experts.size(); i < p["K"]; i++) {
+-            int s_exp;
+-            do {
+-                s_exp = rand() % p["E_N"];
+-            } while (exp_flag[s_exp]);
+-            exp_flag[s_exp] = true;
+-            selected_experts.push_back(s_exp);
+-        }
+-
+-        while (selected_freq.size() < p["E_N"])
+-            selected_freq.push_back(0);
+-
+-        for (auto e : selected_experts)
+-            selected_freq[e]++;
+-
++    const int n=p["E_N"], k=p["K"];
++    if (k<=0 || n<k || p["B"]<=0 || p["T"]<=0)
++        throw std::invalid_argument("Invalid MoE dimensions");
++    const bool choose=p["need_choose"]!=0;
++    const char *prefix=std::getenv("WAFER_MOE_TRACE");
++    moe_trace::Batch batch;
++    if (prefix && *prefix) {
++        batch=moe_trace::next(prefix,context.cid,p["B"]*p["T"],k,n,choose);
++        if (!choose && batch.ids!=selected_experts)
++            throw std::invalid_argument("MoE projection route mismatch");
+     } else {
+-        if (selected_experts.size() != p["K"]) {
+-            LOG_ERROR(matmul_forward_moe.cpp)
+-                << "selected_experts size mismatch: " << selected_experts.size()
+-                << " != " << p["K"];
+-            return;
+-        }
+-    }
+-
+-    for (auto e : selected_experts) {
+-        cout << "Core" << prim_context->cid <<   " selected expert: " << e << endl;
++        batch.key=prim_name;
++        batch.base=data_chunk_addr.at("weight");
++        if (choose) {
++            std::vector<bool> used(n,false);
++            while (batch.ids.size()<size_t(k)) {
++                int e=rand() % n;
++                if (!used[e]) batch.ids.push_back(e);
++                used[e]=true;
++            }
++        } else batch.ids=selected_experts;
++        moe_trace::validate(batch,1,k,n);
+     }
+-
+-    // 优先查看是否有被prefetch的专家
+-    bool checked[selected_experts.size()];
+-    for (int i = 0; i < selected_experts.size(); i++)
+-        checked[i] = false;
+-
+-    for (auto e : selected_experts) {
+-        // if (std::find(prefetched_experts.begin(), prefetched_experts.end(),
+-        //               e) == prefetched_experts.end())
+-        //     continue;
+-
+-        auto label_weight = ETERNAL_PREFIX + prim_name + "_w_" + to_string(e);
+-        checkStaticData(context, dram_time,
+-                        data_chunk_addr["weight"] +
+-                            e * GetFromPairedVector(data_chunk, "weight"),
+-                        GetFromPairedVector(data_chunk, "weight"),
+-                        label_weight);
+-
+-        auto label_bias = ETERNAL_PREFIX + prim_name + "_b_" + to_string(e);
+-        checkStaticData(context, dram_time,
+-                        data_chunk_addr["bias"] +
+-                            e * GetFromPairedVector(data_chunk, "bias"),
+-                        GetFromPairedVector(data_chunk, "bias"), label_bias);
+-
+-        checked[e] = true;
++    if (choose) {
++        selected_experts=batch.ids;
++        if (std::getenv("WAFER_EX13")) {
++            std::cout << "X13 ROUTE " << context.cid;
++            for (int e:batch.ids) std::cout << " " << e;
++            std::cout << std::endl;
++        }
++        if (selected_freq.size()<size_t(n)) selected_freq.resize(n,0);
++        for (int e:batch.ids) ++selected_freq[e];
+     }
+-
+-    for (auto e : selected_experts) {
+-        if (checked[e])
+-            continue;
+-
+-        auto label_weight = ETERNAL_PREFIX + prim_name + "_w_" + to_string(e);
+-        checkStaticData(context, dram_time,
+-                        data_chunk_addr["weight"] +
+-                            e * GetFromPairedVector(data_chunk, "weight"),
+-                        GetFromPairedVector(data_chunk, "weight"),
+-                        label_weight);
+-
+-        auto label_bias = ETERNAL_PREFIX + prim_name + "_b_" + to_string(e);
+-        checkStaticData(context, dram_time,
+-                        data_chunk_addr["bias"] +
+-                            e * GetFromPairedVector(data_chunk, "bias"),
+-                        GetFromPairedVector(data_chunk, "bias"), label_bias);
+-
+-
+-        checked[e] = true;
++    // initializeDefault stores byte lengths, checkStaticData expects elements.
++    const int w=GetFromPairedVector(data_chunk,"weight");
++    const int b=GetFromPairedVector(data_chunk,"bias");
++    for (int e:batch.unique) {
++        auto label_weight = ETERNAL_PREFIX + batch.key + "_w_" + to_string(e);
++        auto label_bias = ETERNAL_PREFIX + batch.key + "_b_" + to_string(e);
++        checkStaticData(context,dram_time,moe_trace::address(batch.base,e,n,w,b,false),w/data_byte,label_weight);
++        checkStaticData(context,dram_time,moe_trace::address(batch.base,e,n,w,b,true),b/data_byte,label_bias);
+     }
+ 
+     if (p["is_merge"])
+@@ -170,5 +112,5 @@ void matmul_forward_moe::taskCore(TaskCoreContext &context, string prim_name,
+         exu_ops = performance_comp;
+     }
+ 
+-    cout << "Core" << prim_context->cid << " selected experts: " << endl;
++
+ }
+\ No newline at end of file
+diff --git a/llm/src/router/router.cpp b/llm/src/router/router.cpp
+index f4c4f69..7814e10 100644
+--- a/llm/src/router/router.cpp
++++ b/llm/src/router/router.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <iostream>
+ #include "router/router.h"
+ #include "utils/print_utils.h"
+ 
+@@ -175,6 +177,7 @@ void RouterUnit::router_execute() {
+             Msg tt = DeserializeMsg(temp);
+ 
+             channel_o[i].write(temp);
++            if (std::getenv("WAFER_EX13") && tt.msg_type_==MSG_TYPE::DATA) std::cout << "X13 HOP " << rid << " " << tt.des_ << " " << tt.length_ << std::endl;
+             data_sent_o[i].write(true);
+ 
+             // need trigger again
+@@ -485,4 +488,4 @@ RouterUnit::~RouterUnit() {
+         delete host_ctrl_sent_o;
+         delete host_ctrl_channel_o;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/llm/src/workercore/logic.cpp b/llm/src/workercore/logic.cpp
+index 86978d3..4655211 100644
+--- a/llm/src/workercore/logic.cpp
++++ b/llm/src/workercore/logic.cpp
+@@ -1,3 +1,5 @@
++#include <cstdlib>
++#include <iostream>
+ #include "systemc.h"
+ #include <deque>
+ #include <iostream>
+@@ -75,6 +77,7 @@ void WorkerCoreExecutor::send_logic() {
+                                        prim->tag_id, length, sc_bv<128>(0x1));
+                     temp_msg.roofline_packets_ = roofline_packets;
+                     send_buffer = temp_msg;
++                    if (std::getenv("WAFER_EX13") ) std::cout << "X13 TX " << cid << " " << prim->des_id << " " << length << std::endl;
+ 
+                     // send_helper_write = 3;
+                     atomic_helper_lock(sc_time_stamp(), 3);
+@@ -499,6 +502,7 @@ void WorkerCoreExecutor::recv_logic() {
+                             wait(ev_recv_msg_type_[MSG_TYPE::DATA]);
+ 
+                         temp = msg_buffer_[MSG_TYPE::DATA].front();
++                        if (std::getenv("WAFER_EX13") ) std::cout << "X13 RX " << cid << " " << temp.length_ << std::endl;
+                     } else if (prim->type == RECV_START) {
+                         while (!msg_buffer_[MSG_TYPE::S_DATA].size())
+                             wait(ev_recv_msg_type_[MSG_TYPE::S_DATA]);
+@@ -698,4 +702,4 @@ void WorkerCoreExecutor::req_logic() {
+ 
+         wait();
+     }
+-}
+\ No newline at end of file
++}
