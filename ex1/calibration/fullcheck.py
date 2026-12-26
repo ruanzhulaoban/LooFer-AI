@@ -193,7 +193,7 @@ def check(folder,nodes,job,edges,w,p,expected):
     ep_load=Counter({r:0 for r in ep})
     expected_sends=Counter()
     ep_rows={}
-    tp=len(attn) or 1
+    tp=len(p['attn_tp_map'][0]) if p.get('attn_tp_map') else len(attn) or 1
     groups=min(tp,p['model']['num_kv_heads'])
     replicas=tp//groups
     mapped={(op['id'],c['id']):op for c in cores for item in c['worklist']
@@ -201,13 +201,27 @@ def check(folder,nodes,job,edges,w,p,expected):
     extra_ops={k:mapped.pop(k) for k in list(mapped) if k[0]<0}
     mode=p.get('tp_reduce','central')
     collective=Counter()
+    projections={}
     for i,c,ops,sfu,vec,cold,hits,read,write,mac in aux:
         op=extra_ops[i,c]
         expected_vec=op['vec']
         if 'native' in op:
             expected_vec=op['output_bytes']//2
             if native.pop((i,c))!=('Residual_f',0,0,expected_vec):raise ValueError('local residual')
-        if vec!=expected_vec or any((sfu,cold,hits,read,write,mac)) or ops!=(op['output_bytes']//2 if op['partial_add'] else 0):
+        if op['collective']=='projection':
+            key=(op['after'],c)
+            if key in projections:raise ValueError('duplicate QKV projection')
+            projections[key]=op
+            h=p['model']['model_dim']
+            width=h//tp
+            t=nodes[op['after']]['tokens']
+            row=kernels.pop((i,c),[])
+            if len(row)!=1 or row[0][0]!='Matmul_f' or row[0][1]!=[t,h,width,1,ops,sfu,vec]:
+                raise ValueError('projection kernel mismatch')
+            if (mac,cold+hits,op['output_bytes'])!=(t*h*width,2*h*width,2*t*width) or read or write or (hits and not p['retain']):
+                raise ValueError('projection traffic or MAC mismatch')
+            collective.update(mac=mac,loaded_B=cold,hit_B=hits,sfu_ops=sfu,projection_calls=1)
+        elif vec!=expected_vec or any((sfu,cold,hits,read,write,mac)) or ops!=(op['output_bytes']//2 if op['partial_add'] else 0):
             raise ValueError('collective compute mismatch')
         if op['collective']=='free':continue
         for j,key in enumerate(op['sram_address']['indata'].split()):
@@ -215,7 +229,7 @@ def check(folder,nodes,job,edges,w,p,expected):
             if (label,cap,length)!=(key.lstrip('_'),op['operand_bytes'][j],op['input_reads'][j]):
                 raise ValueError('collective input mismatch')
             collective.update(tp_sram_read_B=length,tp_restored_B=spill)
-        collective.update(vec_ops=vec,tp_sram_write_B=op['output_bytes'],reduction_adds=ops,exu_ops=ops)
+        collective.update(vec_ops=vec,tp_sram_write_B=op['output_bytes'],reduction_adds=ops if op['partial_add'] else 0,exu_ops=ops)
     if Counter((a[0],a[1]) for a in aux)!=Counter(extra_ops.keys()):
         raise ValueError('missing collective event')
     if workers:
@@ -230,7 +244,7 @@ def check(folder,nodes,job,edges,w,p,expected):
             if n.get('shard_local'):continue
             i=n['id']
             is_att=n['op']=='qkv'
-            ranks=attn if is_att else ffn
+            ranks=(p['attn_tp_map'][n['layer']] if 'attn_tp_map' in p else attn) if is_att else (p['ffn_tp_map'][n['layer']] if 'ffn_tp_map' in p else ffn)
             if ep and n['op']=='gate':
                 owner=events[pos-1][1]
                 broadcasts.append((pos,owner))
@@ -265,9 +279,30 @@ def check(folder,nodes,job,edges,w,p,expected):
                     ep_load[r]+=len(rows)
                 pos+=len(block)
                 recv[owner]-=len(active)-1
+            elif n['op']=='head' and p.get('head_tp'):
+                ranks=p['head_tp']
+                owner=events[pos-1][1]
+                broadcasts.append((pos,owner))
+                block=events[pos:pos+len(ranks)]
+                if sorted((e[0],e[1]) for e in block)!=sorted((i,r) for r in ranks):
+                    raise ValueError('missing vocabulary rank')
+                a,size,*_=regions['head']
+                part=size//len(ranks)
+                x=nodes[i-1]['output_bytes']
+                y=n['output_bytes']//len(ranks)
+                for j,r in enumerate(ranks):
+                    if mapped[i,r]['weights']!=[[a+j*part,part]] or mapped[i,r]['output_bytes']!=y:
+                        raise ValueError('incorrect vocabulary shard')
+                    traffic[owner,r,x,i-1]+=1
+                    traffic[r,owner,y,i]+=1
+                recv[owner]-=len(ranks)-1
+                if sum(o['output_bytes'] for (_,c),o in extra_ops.items() if c==owner and o['collective']=='logits' and o['after']==i)!=n['output_bytes']:
+                    raise ValueError('missing logits gather')
+                pos+=len(block)
             elif ranks and n['op'] in ('gate','qkv'):
                 owner=events[pos-1][1]
                 broadcasts.append((pos,owner))
+                separate=p.get('qkv_workers',[]) if is_att else []
                 block=events[pos:pos+4*len(ranks)]
                 for rank,r in enumerate(ranks):
                     if [e[0] for e in block if e[1]==r]!=list(range(i,i+4)):
@@ -280,17 +315,64 @@ def check(folder,nodes,job,edges,w,p,expected):
                             size,rem=divmod(size,groups if kv else len(ranks))
                             if rem:raise ValueError('unequal weight shards')
                             spans.append([a+(rank//replicas if kv else rank)*size,size])
+                        if separate and part['id']==i:
+                            for z,span in enumerate(spans):
+                                worker=separate[rank+z*len(ranks)]
+                                if projections.pop((i,worker))['weights']!=[span]:raise ValueError('bad projection weights')
+                            spans=[]
                         if mapped[part['id'],r]['weights']!=spans:
                             raise ValueError('incorrect TP weight span')
                 x=2*n['tokens']*p['model']['model_dim']
-                y=x if is_att else 2*p['model']['model_dim']*sum(map(len,n['routes']))
-                for r in ranks:
-                    traffic[owner,r,x,i-1]+=1
-                    if mode=='central':traffic[r,owner,y,i+3]+=1
+                y=x if is_att or 'routes' not in n else 2*p['model']['model_dim']*sum(map(len,n['routes']))
+                relays=p.get('tp_relays',{}).get(n['op'],[])
+                routes=p.get('tp_relay_index',{}).get(n['op'])
+                if relays:
+                    if routes is None:routes=[k%len(relays) for k in range(len(separate or ranks))]
+                    # Other branches may start computing before this relay finishes.
+                    split_cursor=len(broadcasts)
+                    observed=splits[split_cursor:split_cursor+len(relays)]
+                    if Counter(r for _,r in observed)!=Counter(relays):
+                        raise ValueError('missing or duplicated relay')
+                    for j,relay in enumerate(relays):
+                        targets={ranks[k%len(ranks)] for k,b in enumerate(routes) if b==j}
+                        first=next(k for k,event in enumerate(block) if event[1] in targets)
+                        at=next(k for k,r in observed if r==relay)
+                        if not pos<=at<=pos+first:raise ValueError('relay after consumer or before producer')
+                        traffic[owner,relay,x,i-1]+=1
+                    broadcasts.extend(observed)
+                hierarchical=n['op'] in p.get('tp_reduce_via',[])
+                back=p.get('tp_return_index',{}).get(n['op'])
+                if hierarchical and back is None:
+                    back=[j%len(relays) for j in range(len(ranks))] if separate else routes
+                for j,r in enumerate(ranks):
+                    src=relays[j%len(relays) if separate else routes[j]] if relays else owner
+                    if separate:
+                        for z in range(3):
+                            k=j+z*len(ranks)
+                            worker=separate[k]
+                            traffic[relays[routes[k]] if relays else owner,worker,x,i-1]+=1
+                            traffic[worker,r,x//len(ranks),i]+=1
+                        recv[r]-=2
+                    else:traffic[src,r,x,i-1]+=1
+                    if mode=='central':traffic[r,relays[back[j]] if hierarchical else owner,y,i+3]+=1
                 pos+=len(block)
                 if mode=='central':
-                    sums.append((pos,owner,y//2*(len(ranks)-1)))
-                    recv[owner]-=len(ranks)-1
+                    fanin=len(ranks)
+                    if hierarchical:
+                        fanin=len(relays)
+                        partials=reductions[len(sums):len(sums)+fanin]
+                        if Counter(e[1] for e in partials)!=Counter(relays):
+                            raise ValueError('incorrect subtotal ranks')
+                        for when,relay,adds in partials:
+                            leaves=[r for r,b in zip(ranks,back,strict=True) if relays[b]==relay]
+                            last=max(k for k,event in enumerate(block) if event[1] in leaves)
+                            if not pos-len(block)+last<when<=pos or adds!=y//2*(len(leaves)-1):
+                                raise ValueError('invalid subtotal order or arithmetic')
+                            recv[relay]-=len(leaves)-1
+                            traffic[relay,owner,y,i+3]+=1
+                        sums.extend(partials)
+                    sums.append((pos,owner,y//2*(fanin-1)))
+                    recv[owner]-=fanin-1
                 else:
                     check_collective(mode,ranks,owner,i+3,y,extra_ops,edges,traffic,collective,nodes)
             elif not ((attn and n['op'] in ('rope','attention','out')) or
@@ -349,8 +431,12 @@ def check(folder,nodes,job,edges,w,p,expected):
                     totals.update(kv_migration_restored_B=spill)
                 else:totals.update(activation_input_B=length,activation_restored_B=spill)
             if total!=op['read_bytes']:raise ValueError(f'activation read mismatch at {i}')
+        if 'attn_tp_map' in p:attn=p['attn_tp_map'][n['layer']] if n['layer']>=0 else []
+        if 'ffn_tp_map' in p:ffn=p['ffn_tp_map'][n['layer']] if n['layer']>=0 else []
         d=tp if core in attn else len(ffn) if core in ffn else 1
+        if n['op']=='head' and p.get('head_tp'):d=len(p['head_tp'])
         slot_id=n['request']*p['model']['num_layers']+n['layer']
+        if p['model'].get('independent_kv'):slot_id+=(n['request']*(w['depth']-1)+n['round'])*p['model']['huginn_recurrent_layers']
         if core in attn:slot_id=slot_id*tp+attn.index(core)
         rows=kernels.pop((i,core),[])
         if [args[:4] for _,args in rows]!=op.get('kernels',[]):
@@ -421,14 +507,15 @@ def check(folder,nodes,job,edges,w,p,expected):
         if n['op']=='qkv':
             model=p['model']
             target+=2*n['tokens']*model['model_dim']*model['head_dim']*model['num_kv_heads']*(replicas-1)
+            if p.get('qkv_workers'):target=0
         if (mac*d,ops,sfu,vec,read*groups,write*groups)!=(target,x,y,z,n['kv_read'],n['kv_write']):
             raise ValueError(f"operator mismatch at {i} {n['op']}")
         if cold+hits!=sum(size for _,size in op['weights']) or (hits and not p['retain']):
             raise ValueError(f'weight mismatch at {i}')
         totals.update(mac=mac,exu_ops=ops,vec_ops=vec,sfu_ops=sfu,kv_read=read,kv_write=write,loaded_B=cold,hit_B=hits,
-                      layers=int(n['op']=='ffn_add'),rounds=int(n['op']=='qkv' and n['layer']==p['model']['huginn_prelude_layers']),
+                      layers=int(n['op']=='ffn_add'),rounds=int(n['op']=='qkv' and (not attn or core==attn[0]) and n['layer']==p['model']['huginn_prelude_layers']),
                       injections=int(n['op']=='inject'),state_inits=int(n['op']=='state_init'))
-    if kernels or native or pd or expert_rows:raise ValueError('unmatched native kernels')
+    if kernels or native or pd or expert_rows or projections:raise ValueError('unmatched native kernels')
     for key in ('layers','rounds','kv_write'):
         if totals[key]!=expected[key]*(replicas if key=='kv_write' else 1):raise ValueError(f'{key} mismatch')
     m=p['model'];h=m['model_dim'];k=m['head_dim']*m['num_kv_heads']
@@ -448,12 +535,15 @@ def check(folder,nodes,job,edges,w,p,expected):
         tokens=prompt+w['decode']
         ref+=layers*(tokens*linear+h*tokens*(tokens+1))
         ref+=enabled*w['depth']*tokens*h*h+(1+w['decode'])*h*m['vocab_size']
+    gate_mac=sum(t+w['decode'] for t in w['prompts'])*h*w['depth'] if m.get('round_gate') else 0
+    ref+=gate_mac
+    if not m['num_experts']:ref+=3*h*m['expert_inter_dim']*layers*sum(t+w['decode'] for t in w['prompts'])
     history=sum(w['decode']*prompt+w['decode']*(w['decode']-1)//2 for prompt in w['prompts'])
     if totals['kv_read']!=4*k*layers*history*replicas:raise ValueError('KV read checksum mismatch')
     extra=2*h*k*layers*(sum(w['prompts'])+w['decode']*len(w['prompts']))*(replicas-1)
     inj=enabled*w['depth']*h*h*sum(t+w['decode'] for t in w['prompts'])
-    totals.update(logical_mac=ref,injection_mac=inj,backbone_mac=ref-inj)
-    if attn:totals.update(kv_copies=replicas,kv_replica_mac=extra,logical_mac=ref)
+    totals.update(logical_mac=ref,injection_mac=inj,backbone_mac=ref-inj-gate_mac,exit_gate_mac=gate_mac)
+    if p.get('attn_tp'):totals.update(kv_copies=replicas,kv_replica_mac=extra)
     if 'kv_block' in p and totals['kv_released_B']!=totals['kv_write']:
         raise ValueError('unreleased KV bytes')
     if totals['mac']!=ref+extra:raise ValueError('graph MAC checksum mismatch')

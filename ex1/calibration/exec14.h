@@ -328,6 +328,19 @@ const json& loofer_input(int index) { return TensorEvent::inputSpec(index); }
 class MergePartial : public Merge_matmul {
 public:
     MergePartial(){ name="MergePartial"; }
+    void initialize() override {
+        Merge_matmul::initialize();
+        // One native multi-source receive backs all equal-size partials.
+        // Pack adjacent aligned reads into the available label slots.
+        const int n=param_value.at("slice");
+        if(n<=MAX_SPLIT_NUM)return;
+        const int bytes=data_size_input.at(0);
+        if(n>255 || bytes%64 || bytes>INT32_MAX/n)
+            throw std::invalid_argument("invalid packed partials");
+        data_size_input.resize(MAX_SPLIT_NUM);
+        for(int i=0;i<MAX_SPLIT_NUM;++i)
+            data_size_input[i]=bytes*(n/MAX_SPLIT_NUM+(i<n%MAX_SPLIT_NUM));
+    }
     void taskCore(TaskCoreContext& ctx,string label,uint64_t& dram,uint64_t& exu,
                   uint64_t& sfu,uint64_t& vec) override {
         Merge_matmul::taskCore(ctx,label,dram,exu,sfu,vec);

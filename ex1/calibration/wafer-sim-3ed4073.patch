@@ -351,3 +351,67 @@ index 86978d3..4655211 100644
 -}
 \ No newline at end of file
 +}
+diff --git a/llm/include/prims/moe_trace.h b/llm/include/prims/moe_trace.h
+new file mode 100644
+index 0000000..f76036b
+--- /dev/null
++++ b/llm/include/prims/moe_trace.h
+@@ -0,0 +1,58 @@
++#pragma once
++#include <algorithm>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <cstdint>
++#include <map>
++
++namespace moe_trace {
++struct Batch {
++    std::string key;
++    uint64_t base = 0;
++    std::vector<int> ids;
++    std::vector<int> unique;
++};
++inline void validate(Batch &b, int tokens, int k, int n) {
++    if (tokens<=0 || k<=0 || k>n || b.ids.size()!=size_t(tokens)*k)
++        throw std::invalid_argument("MoE route shape");
++    std::vector<int> seen(n,-1);
++    b.unique.clear();
++    for (size_t i=0;i<b.ids.size();++i) {
++        int e=b.ids[i], t=int(i/k);
++        if (e<0 || e>=n || seen[e]==t) throw std::invalid_argument("MoE invalid/duplicate expert");
++        if (seen[e]<0) b.unique.push_back(e);
++        seen[e]=t;
++    }
++}
++inline Batch read(std::istream &in, int tokens, int k, int n, bool choose) {
++    std::string line;
++    if (!std::getline(in,line)) throw std::runtime_error("MoE trace exhausted");
++    std::istringstream s(line);
++    Batch b;
++    int flag;
++    if (!(s>>b.key>>b.base>>flag) || flag!=int(choose)) throw std::invalid_argument("MoE trace header");
++    int e;
++    while (s >> std::ws && !s.eof()) {
++        if (!(s>>e)) throw std::invalid_argument("MoE trace syntax");
++        b.ids.push_back(e);
++    }
++    validate(b,tokens,k,n);
++    return b;
++}
++inline Batch next(const std::string &prefix,int cid,int tokens,int k,int n,bool choose) {
++    static thread_local std::map<std::string,std::ifstream> streams;
++    const auto path=prefix+"."+std::to_string(cid)+".txt";
++    auto &in=streams.try_emplace(path,path).first->second;
++    if (!in) throw std::runtime_error("Unavailable/exhausted MoE trace: "+path);
++    return read(in,tokens,k,n,choose);
++}
++inline uint64_t address(uint64_t base,int e,int n,int w,int b,bool bias) {
++    if (e<0 || e>=n || w<=0 || b<=0 || base>UINT64_MAX-uint64_t(n)*(uint64_t(w)+b))
++        throw std::invalid_argument("MoE address range");
++    return base+(bias ? uint64_t(n)*w+uint64_t(e)*b : uint64_t(e)*w);
++}
++}

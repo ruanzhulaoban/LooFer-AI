@@ -48,6 +48,7 @@ def main():
                         help='propagate compatible shards or materialize each TP result on the owner')
     parser.add_argument('--tp-reduce',choices=['central','tree','ring-all-reduce','reduce-scatter'],
                         default='central',help='collective for attention and FFN TP row projections')
+    parser.add_argument('--ffn-tp-map',type=Path,help='JSON array of ordered worker IDs per physical layer, 2-16 per group')
     parser.add_argument('--ffn-tp',nargs='+',type=int,help='dedicated cores for equal FFN intermediate shards (2-16)')
     parser.add_argument('--profile',type=Path,help='JSON overrides for the model and placement')
     parser.add_argument('--depth',nargs='+',type=int)
@@ -81,6 +82,17 @@ def main():
             p['cores']=a.cores
         m=p['model']
         if a.dramsys:p['dramsys']=a.dramsys
+        if a.ffn_tp_map:
+            if a.ffn_tp or a.ep:raise ValueError('choose one FFN TP map, global TP group or EP')
+            groups=load(a.ffn_tp_map)
+            if not isinstance(groups,list) or len(groups)!=m['num_layers']:
+                raise ValueError('expected one FFN TP group per physical layer')
+            for ranks in groups:
+                if (not isinstance(ranks,list) or not 2<=len(ranks)<=16 or
+                    any(type(c)!=int or not 0<=c<p['grid']**2 or c in p['cores'] for c in ranks)
+                    or len(set(ranks))!=len(ranks) or m['expert_inter_dim']%len(ranks)):
+                    raise ValueError('invalid FFN TP layer group')
+            p.update(ffn_tp_map=groups,ffn_tp=list(dict.fromkeys(c for ranks in groups for c in ranks)))
         if a.ffn_tp:
             ranks=a.ffn_tp
             if (not 2<=len(ranks)<=16 or len(set(ranks))!=len(ranks)
@@ -112,7 +124,7 @@ def main():
         p.update(kv_block=a.kv_block_tokens,kv_moves=a.kv_move or [])
         p['tp_layout']=a.tp_layout
         if a.tp_reduce!='central':
-            if not (a.ffn_tp or a.attn_tp):raise ValueError('--tp-reduce requires a TP group')
+            if not (p.get('ffn_tp') or a.attn_tp):raise ValueError('--tp-reduce requires a TP group')
             p['tp_reduce']=a.tp_reduce
         routes=load(a.routes) if a.routes else None
         if a.routes and not isinstance(routes,list):raise ValueError('expected a JSON route array')

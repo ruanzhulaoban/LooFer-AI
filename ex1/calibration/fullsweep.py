@@ -68,10 +68,10 @@ def bind_activation_views(work,p,w):
                     qk=rope['output_bytes']
                     caps=[qk,qkv['output_bytes']]
                     spans=[[[0,qk]],[[qk,size-qk]]]
-                elif kind=='final_norm':
+                elif kind=='final_norm' or (kind=='head' and p['model'].get('round_gate')):
                     caps=[size*op['tokens']]
                     spans=[[[caps[0]-size,size]]]
-                elif kind in ('gate','up') and core not in p.get('ep',[]):
+                elif 'routes' in op and kind in ('gate','up') and core not in p.get('ep',[]):
                     unit=2*p['model']['model_dim']
                     caps=[len(op['routes'])*unit]
                     spans=[[[token*unit,unit] for row in dispatch(op['routes'],[0]*op['expert_count']).values()
@@ -126,7 +126,7 @@ def lower(blocks,assignment,p,w,weights):
                 q=item['request']
                 if slots.setdefault((q,item['layer']),core)!=core:
                     raise ValueError('KV migration unsupported')
-                slot=q*model['num_layers']+item['layer']
+                slot=item.get('logical_slot',q*model['num_layers']+item['layer'])
                 if slot>=2**31 or item['kv_read']+item['kv_write']>=2**29:
                     raise ValueError('native PD slot or KV size overflow')
                 item['kv_slot']=slot
@@ -150,9 +150,9 @@ def lower(blocks,assignment,p,w,weights):
             elif kind=='swiglu_forward' and not (p.get('ffn_tp') or p.get('ep')):
                 gate,up=prims[-2:]
                 if [gate['op'],up['op']]!=['gate','up']:raise ValueError('missing gated inputs')
-                norm,router,top=prims[-5:-2]
+                norm,router,top=prims[-5:-2] if 'routes' in gate else (prims[-3],None,None)
                 source=norm['sram_address']['outdata']
-                router['sram_address']['indata']='_'+source
+                if router:router['sram_address']['indata']='_'+source
                 gate['sram_address']['indata']='_'+source
                 up['sram_address']['indata']=source
                 item['sram_address']['indata']=gate['sram_address']['outdata']+' '+inp
@@ -201,7 +201,8 @@ def kv_schedule(nodes,p,w,assignment):
     length=max(w['prompts'])+w['decode']
     layers=m['num_layers']
     unit=4*m['head_dim']*m['num_kv_heads']
-    degree=len(p.get('attn_tp',[])) or 1
+    degree=len(p['attn_tp_map'][0]) if p.get('attn_tp_map') else len(p.get('attn_tp',[])) or 1
+    if m.get('independent_kv'):layers+=(w['depth']-1)*m['huginn_recurrent_layers']
     if block<0 or block*unit>=2**31:raise ValueError('invalid KV block size')
     stride=(length+block-1)//block if block else 1
     if stride*degree*len(w['prompts'])*layers>=2**31:raise ValueError('KV slot overflow')
@@ -235,6 +236,7 @@ def kv_schedule(nodes,p,w,assignment):
                 core=owners.setdefault((q,l),assignment[name])
             else:core=assignment[name]
             if n['op']=='attention':
+                if m.get('independent_kv'):n['logical_slot']=q*layers+l+n['round']*m['huginn_recurrent_layers']
                 n.update(kv_final=step==w['decode'] and bool(n['kv_write']),kv_block=block,kv_stride=stride)
                 shard=unit//min(degree,m['num_kv_heads'])
                 if min(block or length,length)*shard>p['sram_bytes']:
@@ -263,6 +265,7 @@ def run(folder,job,p,timeout):
     hw=load(root.parent/'counts/hw.json')
     hw['x']=p['grid'];hw['memory']['sram_size']=p['sram_bytes']
     spec=load(root.parent/'counts/spec.json')
+    if p.get('fast_warmup'):spec['noc']['fast_warmup']=True
     binary=exe
     resources=[]
     mode=p.get('dramsys')
@@ -484,13 +487,16 @@ def describe_layouts(nodes,job,p):
         cores=[c for c,_ in group]
         if len(cores)>1:
             order=p.get('attn_tp',[])+p.get('ffn_tp',[])+p.get('ep',[])
+            if 'ffn_tp_map' in p and cores[0] in p['ffn_tp']:order=p['ffn_tp_map'][node['layer']]
+            if 'attn_tp_map' in p and cores[0] in p['attn_tp']:order=p['attn_tp_map'][node['layer']]
+            if node['op']=='head':order=p['head_tp']
             group.sort(key=lambda pair:order.index(pair[0]))
             cores=[c for c,_ in group]
         if 'layout' not in node:
             size=node['output_bytes']
             rows=node['tokens']
             if node['op'] in ('head','final_norm','release'):rows=1
-            if node['op'] in ('gate','up','swiglu','down','inverse','topk'):
+            if p['model']['num_experts'] and node['op'] in ('gate','up','swiglu','down','inverse','topk'):
                 start=node['id']
                 while nodes[start]['op']!='topk':start-=1
                 rows=sum(map(len,nodes[start+1]['routes']))
@@ -586,7 +592,31 @@ def bind_tp(work,p,edges,model,logical):
 
     serial=0
 
-    def collective(group,shards,owner,ranks,x,size,rows,following,side):
+    def broadcast(owner,ops,count,ranks,gate,t,x):
+        relays=p.get('tp_relays',{}).get(gate['op'],[])
+        if not relays:
+            emit(owner,ops,count,[dict(dest=r) for r in ranks])
+            return {}
+        if (not set(relays)<=set(p.get('attn_tp',[])+p.get('ffn_tp',[])) or
+            len(set(relays))!=len(relays) or len(relays)>len(ranks) or
+            set(relays)&set(ranks+[owner]) or p.get('tp_reduce','central')!='central'):
+            raise ValueError('invalid TP relay cores or reduction')
+        emit(owner,ops,count,[dict(dest=r) for r in relays])
+        parents={}
+        order=p.get('tp_relay_index',{}).get(gate['op'])
+        if order is None:order=[i%len(relays) for i in range(len(ranks))]
+        if len(order)!=len(ranks) or any(type(i)!=int for i in order) or set(order)!=set(range(len(relays))):
+            raise ValueError('one relay index per broadcast destination, no empty groups')
+        for j,r in enumerate(relays):
+            leaves=[c for c,k in zip(ranks,order) if k==j]
+            msg=boundary('Split_matmul',t,x,'input_label','relay'+str(gate['id']))
+            msg['slice']=len(leaves)
+            emit(r,[msg],1,[dict(dest=c) for c in leaves])
+            edges.append(dict(src=owner,dst=r,bytes=x,after=gate['id']-1,kind='activation'))
+            parents.update({c:r for c in leaves})
+        return parents
+
+    def collective(group,shards,owner,ranks,x,size,rows,following,side,parents):
         nonlocal serial
         mode=p.get('tp_reduce','central')
         last=group[-1]
@@ -616,13 +646,41 @@ def bind_tp(work,p,edges,model,logical):
         def edge(src,dst,length,stage,k):
             edges.append(dict(src=src,dst=dst,bytes=length,kind='activation',after=after,
                               collective=stage,chunk=k))
+        hierarchical=group[0]['op'] in p.get('tp_reduce_via',[])
+        if hierarchical and (not parents or mode!='central'):
+            raise ValueError('hierarchical reduction needs broadcast relays')
+        returns=parents
+        indices=p.get('tp_return_index',{}).get(group[0]['op'])
+        if indices is not None:
+            relays=p.get('tp_relays',{}).get(group[0]['op'],[])
+            if (not hierarchical or len(indices)!=len(ranks) or any(type(i)!=int for i in indices)
+                or set(indices)!=set(range(len(relays))) or any(indices.count(i)<2 for i in set(indices))):
+                raise ValueError('invalid TP return groups')
+            returns={r:relays[i] for r,i in zip(ranks,indices)}
+        def merge_inputs(fanin,dst):
+            if not 2<=fanin<=255 or (fanin>16 and (size%64 or fanin*size>=2**31)):
+                raise ValueError('invalid partial fan-in or alignment')
+            msg=boundary('MergePartial',rows,size,'_input_label '*(min(fanin,16)-1)+'input_label',dst)
+            msg['slice']=fanin
+            return msg
         for r,shard in zip(ranks,shards,strict=True):
-            edges.append(dict(src=owner,dst=r,bytes=x,after=group[0]['id']-1,kind='activation'))
-            emit(r,shard,1,[dict(dest=owner)] if mode=='central' else [])
+            src=parents.get(r,owner)
+            dst=returns[r] if hierarchical else owner
+            gather=group[0]['op']=='qkv' and p.get('qkv_workers')
+            if not gather:
+                edges.append(dict(src=src,dst=r,bytes=x,after=group[0]['id']-1,kind='activation'))
+            emit(r,shard,3 if gather else 1,[dict(dest=dst)] if mode=='central' else [])
             if mode=='central':
-                edges.append(dict(src=r,dst=owner,bytes=size,after=after,kind='activation'))
+                edges.append(dict(src=r,dst=dst,bytes=size,after=after,kind='activation'))
         if mode=='central':
-            return n,[boundary('MergePartial',rows,size,'_input_label '*(n-1)+'input_label',label)]
+            if hierarchical:
+                from collections import Counter
+                branches=Counter(returns.values())
+                for relay,width in branches.items():
+                    emit(relay,[merge_inputs(width,'subtotal'+str(after))],width,[dict(dest=owner)])
+                    edges.append(dict(src=relay,dst=owner,bytes=size,after=after,kind='activation'))
+                n=len(branches)
+            return n,[merge_inputs(n,label)]
         if size>65535*16:raise ValueError('TP return exceeds native packet limit')
         def primitive(stage,inputs,length,dst,adds=0):
             nonlocal serial
@@ -740,17 +798,82 @@ def bind_tp(work,p,edges,model,logical):
         start=0
         prefix=[]
         for i,gate in enumerate(ops):
+            if gate['op']=='head' and p.get('head_tp'):
+                from copy import deepcopy
+                ranks=p['head_tp']
+                degree=len(ranks)
+                h,v=model['model_dim'],model['vocab_size']
+                if (degree<2 or len(set(ranks))!=degree or v%degree or
+                    not set(ranks)<=set(p.get('ffn_tp',[])+p.get('attn_tp',[])) or
+                    not i or ops[i-1]['op'] not in ('round_norm','final_norm')):
+                    raise ValueError('head_tp needs distinct TP workers, divisible vocabulary and local norm')
+                norm=ops[i-1]
+                x=norm['output_bytes']
+                width=v//degree
+                y=4*width
+                base,total=gate['weights'][0]
+                if total!=2*h*v or y>65535*16 or y%16:raise ValueError('invalid packed vocabulary shard')
+                split=boundary('Split_matmul',1,x,norm['sram_address']['outdata'],'b'+str(gate['id']))
+                emit(owner,prefix+ops[start:i]+[split],count,[dict(dest=r) for r in ranks])
+                for j,r in enumerate(ranks):
+                    part=deepcopy(gate)
+                    part.update(weights=[[base+j*2*h*width,2*h*width]],kernels=[[1,h,width,1]],
+                                mac=h*width,output_bytes=y)
+                    part['sram_address']['indata']='input_label'
+                    emit(r,[part],1,[dict(dest=owner)])
+                    edges.extend([dict(src=owner,dst=r,bytes=x,after=gate['id']-1,kind='activation'),
+                                  dict(src=r,dst=owner,bytes=y,after=gate['id'],kind='activation')])
+                # One native multi-source receive, then materialize the FP32 logits.
+                serial+=1
+                length=y*degree
+                prefix=[dict(id=-serial,op='tp_logits',type='TensorEvent',collective='logits',
+                    after=gate['id'],operand_bytes=[length],input_spans=[[[0,length]]],
+                    input_reads=[length],read_bytes=length,output_bytes=length,
+                    sram_address=dict(indata='input_label',outdata=gate['sram_address']['outdata']),
+                    dram_address=dict(input=0,data=0,output=0),weights=[],retain=False,
+                    tile_bytes=p['tile_bytes'],mac=0,sfu=0,vec=0,partial_add=False,kv_read=0,kv_write=0)]
+                count,start=degree,i+1
+                logical[gate['id']]['materialized_layout']=dict(tensor_layout([1,v],[owner]),element_bytes=4)
+                continue
             if gate['op']=='qkv' and p.get('attn_tp'):
-                ranks=p['attn_tp']
+                ranks=p['attn_tp_map'][gate['layer']] if 'attn_tp_map' in p else p['attn_tp']
                 degree=len(ranks)
                 norm=ops[i-1]
                 if norm['op']!='attn_norm':raise ValueError('expected attention norm')
                 group=ops[i:i+4]
                 t=gate['tokens']; size=norm['output_bytes']
                 split=boundary('Split_matmul',t,size,norm['sram_address']['outdata'],'b'+str(gate['id']))
-                emit(owner,prefix+ops[start:i]+[split],count,[dict(dest=r) for r in ranks])
+                workers=p.get('qkv_workers',[])
+                if workers and (len(workers)!=degree*3 or len(set(workers))!=len(workers)
+                                or not set(workers)<=set(p['ffn_tp']) or set(workers)&set(ranks)
+                                or model['num_heads']!=model['num_kv_heads'] or not p.get('native_inputs')):
+                    raise ValueError('separate QKV needs three distinct worker groups for MHA')
+                parents=broadcast(owner,prefix+ops[start:i]+[split],count,workers or ranks,gate,t,size)
                 shards=[attention_shard(group,model,rank,degree) for rank in range(degree)]
-                count,prefix=collective(group,shards,owner,ranks,size,size,t,ops[i+4:],norm)
+                if workers:
+                    h=model['model_dim']
+                    for j,c in enumerate(workers):
+                        dest=ranks[j%degree]
+                        q=shards[j%degree][0]
+                        span=q['weights'][j//degree]
+                        width=span[1]//(2*h)
+                        length=2*t*width
+                        if length%16 or length>65535*16:raise ValueError('QKV transfer size')
+                        serial+=1
+                        proj=dict(q,id=-serial,op='qkv_projection',collective='projection',after=q['id'],
+                            partial_add=False,weights=[span],mac=t*h*width,kernels=[[t,h,width,1]],
+                            output_bytes=length,operand_bytes=[size],input_reads=[size],input_spans=[[[0,size]]],
+                            sram_address=dict(indata='input_label',outdata='proj'+str(serial)))
+                        validate_kernels(proj)
+                        emit(c,[proj],1,[dict(dest=dest)])
+                        edges.extend([dict(src=parents.get(c,owner),dst=c,bytes=size,after=q['id']-1,kind='activation'),
+                                      dict(src=c,dst=dest,bytes=length,after=q['id'],kind='activation')])
+                    relays=p.get('tp_relays',{}).get('qkv',[])
+                    parents={r:relays[j%len(relays)] for j,r in enumerate(ranks)} if relays else {}
+                    for shard in shards:
+                        q=shard[0]
+                        q.update(mac=0,weights=[],kernels=[],read_bytes=q['output_bytes'],operand_bytes=[q['output_bytes']])
+                count,prefix=collective(group,shards,owner,ranks,size,size,t,ops[i+4:],norm,parents)
                 start=i+4+int(logical[ops[i+4]["id"]].get("shard_local",False))
                 continue
             if gate['op']=='gate' and p.get('ep'):
@@ -764,7 +887,7 @@ def bind_tp(work,p,edges,model,logical):
                 sizes={r:unit*len(rows) for r,rows in buckets.items()}
                 if max(sizes.values())>65535*16:raise ValueError('EP message exceeds native packet limit')
                 label=norm['sram_address']['outdata']
-                router['sram_address']['indata']='_'+label
+                if router:router['sram_address']['indata']='_'+label
                 total=sum(sizes.values())
                 if total>=2**28:raise ValueError('EP pack overflow')
                 split=boundary('Split_matmul',1,unit,label,'b'+str(gate['id']))
@@ -783,24 +906,25 @@ def bind_tp(work,p,edges,model,logical):
                 if mix['op']=='inverse':bind_reordered(ops[start+1],top,mix)
                 continue
             if gate['op']!='gate' or not p.get('ffn_tp'):continue
-            ranks=p['ffn_tp']
+            ranks=p['ffn_tp_map'][gate['layer']] if 'ffn_tp_map' in p else p['ffn_tp']
             degree=len(ranks)
-            norm,router,top=ops[i-3:i]
+            dense='routes' not in gate
+            norm,router,top=(ops[i-1],None,None) if dense else ops[i-3:i]
             group=ops[i:i+4]
-            if [x['op'] for x in [norm,router,top,*group]]!=[
+            if not dense and [x['op'] for x in [norm,router,top,*group]]!=[
                     'ffn_norm','router','topk','gate','up','swiglu','down']:
                 raise ValueError('unsupported FFN dependency order')
             t=gate['tokens']
             x=norm['output_bytes']
             y=group[-1]['output_bytes']
             label=norm['sram_address']['outdata']
-            router['sram_address']['indata']='_'+label
+            if router:router['sram_address']['indata']='_'+label
             split=boundary('Split_matmul',t,x,label,'b'+str(gate['id']))
-            emit(owner,prefix+ops[start:i]+[split],count,[dict(dest=r) for r in ranks])
-            assignments=sum(map(len,gate['routes']))
-            if assignments not in plans:
-                plans[assignments]=native_gated_plan(native,model,assignments,1,degree)
-            plan=plans[assignments]
+            parents=broadcast(owner,prefix+ops[start:i]+[split],count,ranks,gate,t,x)
+            assignments=t if dense else sum(map(len,gate['routes']))
+            if (assignments,degree) not in plans:
+                plans[assignments,degree]=native_gated_plan(native,model,assignments,1,degree)
+            plan=plans[assignments,degree]
             shards=[]
             for rank,r in enumerate(ranks):
                 shard=[]
@@ -825,7 +949,8 @@ def bind_tp(work,p,edges,model,logical):
                 shard[2]['operand_bytes']=[z['output_bytes'] for z in shard[:2]]
                 shards.append(shard)
             start=i+4
-            count,prefix=collective(group,shards,owner,ranks,x,y,assignments,ops[start:],top)
+            count,prefix=collective(group,shards,owner,ranks,x,y,assignments,ops[start:],top,parents)
+            if dense:continue
             if logical[ops[start]['id']].get('shard_local'):
                 start+=2 if ops[start]['op']=='inverse' else 1
                 continue

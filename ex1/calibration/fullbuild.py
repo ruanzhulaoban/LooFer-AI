@@ -167,6 +167,41 @@ if(!SPEC_USE_BEHA_DRAM && !dummy_alloc && data_size_in_byte>0){
 """
 marker='int sram_bitw = GetCoreHWConfig(context.cid)->sram_bitwidth;'
 custom('utils/memory_utils.cpp',[
+    # Keep residual spill traffic in the selected DRAM model.
+    ("""        nb_dcache->reconfigure(inp_global_addr +
+                                   cache_lines * cache_count * dma_read_count,
+                               1, cache_count, cache_lines, 0);
+        start_nbdram = sc_time_stamp();
+
+        context.event_engine->add_event("Core " + ToHexString(context.cid),
+                                        "W_Dram", "B",
+                                        Trace_event_util("W_Dram"));
+        wait(*e_nbdram);
+        context.event_engine->add_event("Core " + ToHexString(context.cid),
+                                        "W_Dram", "E",
+                                        Trace_event_util("W_Dram"));
+""","""        if (!SPEC_USE_BEHA_DRAM)
+            nb_dcache->reconfigure(inp_global_addr +
+                                   cache_lines * cache_count * dma_read_count,
+                               1, cache_count, cache_lines, 0);
+        start_nbdram = sc_time_stamp();
+
+        context.event_engine->add_event("Core " + ToHexString(context.cid),
+                                        "W_Dram", "B",
+                                        Trace_event_util("W_Dram"));
+        if (SPEC_USE_BEHA_DRAM) {
+            // Match the read tail: one complete transfer at behavioral bandwidth.
+            auto require_byte = cache_count * cache_lines / 8;
+            float need_NS = (float)require_byte / HW_BEHA_DRAM_UTIL /
+                            (15.0 * GetCoreHWConfig(context.cid)->dram_bw / 8);
+            wait(static_cast<int>(need_NS), SC_NS);
+        } else {
+            wait(*e_nbdram);
+        }
+        context.event_engine->add_event("Core " + ToHexString(context.cid),
+                                        "W_Dram", "E",
+                                        Trace_event_util("W_Dram"));
+"""),
     ('<< sram_addr_temp;\n            << std::endl;', '<< sram_addr_temp;'),
     ('sram_addr_offset = sram_manager_->get_address_index(alloc_id);',
      'sram_addr_offset = sram_manager_->get_address(alloc_id)*8/sram_bitw;'),

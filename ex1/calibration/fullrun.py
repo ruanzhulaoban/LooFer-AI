@@ -86,7 +86,7 @@ def graph(m,w,cycle,policy):
                     op("inject",4*n,2*n,t*h*h,3*n+h,3*h,["adapter","A_log","dt_bias"])
                 op("attn_norm",2*n,2*n,weights=[prefix+"attn_norm"])
                 op("qkv",2*n,2*t*(h+2*k),t*h*(h+2*k),weights=[prefix+x for x in "qkv"])
-                keep=layer<pre or layer>=stop or iteration+1==depth
+                keep=m.get('independent_kv') or layer<pre or layer>=stop or iteration+1==depth
                 rotary=m["rope_head_dim"]
                 op("rope",2*t*(h+k),2*t*(h+k))
                 nodes[-1]["native"]=dict(kind="rope_forward",params=dict(
@@ -99,6 +99,13 @@ def graph(m,w,cycle,policy):
                 op("attn_add",4*n,2*n)
                 group=f"{layer}.ffn"
                 op("ffn_norm",2*n,2*n,weights=[prefix+"ffn_norm"])
+                if not e:
+                    for proj in ('gate','up'):
+                        op(proj,2*n,2*t*f,n*f,weights=[prefix+proj])
+                    op('swiglu',4*t*f,2*t*f)
+                    op('down',2*t*f,2*n,n*f,weights=[prefix+'down'])
+                    op('ffn_add',4*n,2*n)
+                    continue
                 if 'routes' in w:
                     route=traces[q,step,iteration,layer]
                 else:
@@ -122,8 +129,11 @@ def graph(m,w,cycle,policy):
                 op("merge",2*a*h+6*a+index_bytes,2*n,vec=(2*a-t)*h+address_ops)
                 if 'inverse' in w:nodes[-2 if mode=='separate' else -1]['inverse_mode']=mode
                 op("ffn_add",4*n,2*n)
+            if m.get('round_gate'):
+                # Gate on normalized states, retaining the full stream for the next pass.
+                op('round_norm',2*n,2*n,n,vec=3*t,sfu=t,weights=['final_norm','exit_gate','exit_bias'])
         group="output";layer=-1;iteration=-1
-        op("final_norm",2*h,2*h,weights=["final_norm"])
+        if not m.get("round_gate"):op("final_norm",2*h,2*h,weights=["final_norm"])
         op("head",2*h,4*v,h*v,weights=["head"])
         if turn+1<len(sequence):op("release",0,16)
     for node in nodes:describe_kernels(node,m,w)
@@ -135,7 +145,8 @@ def describe_kernels(op,m,w):
     name=op['op']
     h=m['model_dim']; d=m['head_dim']; k=d*m['num_kv_heads']
     t=op['tokens']; f=m['expert_inter_dim']
-    if name.endswith('_norm'):
+    if name=='round_norm':shapes=[[t,h,0,1],[t,h,1,1]]
+    elif name.endswith('_norm'):
         shapes=[[1 if name=='final_norm' else t,h,0,1]]
     elif name in ('attn_add','ffn_add','swiglu'):
         op['native']=dict(kind='swiglu_forward' if name=='swiglu' else 'Residual_f',

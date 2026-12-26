@@ -45,13 +45,16 @@ def layout(m):
     add('embed',v,h)
     for l in range(m['num_layers']):
         for key,shape in [('attn_norm',(h,)),('q',(h,h)),('k',(k,h)),('v',(k,h)),('out',(h,h)),('ffn_norm',(h,)),('router',(e,h))]:
-            add(f'{l}.{key}',*shape)
+            if key!='router' or e:add(f'{l}.{key}',*shape)
+        if not e:
+            add(f'{l}.gate',f,h);add(f'{l}.up',f,h);add(f'{l}.down',h,f)
         for j in range(e):
             for key in ('gate','up','down'):
                 add(f'{l}.{key}.{j}',*((h,f) if key=='down' else (f,h)))
     if m.get('injection','diagonal')=='diagonal':
         add('adapter',h,h)
         for key in ('A_log','dt_bias'):add(key,h)
+    if m.get('round_gate'):add('exit_gate',h);add('exit_bias',1)
     add('final_norm',h)
     add('head',v,h)
     return d,end
@@ -60,17 +63,22 @@ def profile(path=None):
     overrides=load(path) if path else {}
     extra=set(overrides)-set(DEFAULTS)-{'model'}
     patch=overrides.get('model',{})
-    extra.update(set(patch)-set(MODEL_FIELDS)-{'injection'})
+    extra.update(set(patch)-set(MODEL_FIELDS)-{'injection','round_gate','independent_kv'})
     if extra:raise ValueError(f'unknown profile keys {sorted(extra)}')
     base=load(ROOT.parent/'config.json')['model']
     m={key:patch.get(key,base[key]) for key in MODEL_FIELDS}
+    if patch.get('num_experts')==0:m['num_activated_experts']=patch.get('num_activated_experts',0)
     p={**DEFAULTS,**overrides,'model':m}
     for k,v in m.items():
-        if type(v)!=int or v<(0 if k in ('huginn_prelude_layers','huginn_coda_layers') else 1):
+        if type(v)!=int or v<(0 if (not m['num_experts'] and k in ('num_experts','num_activated_experts')) or k in ('huginn_prelude_layers','huginn_coda_layers') else 1):
             raise ValueError(f'invalid model.{k}')
     for k,v in DEFAULTS.items():
         if type(p[k])!=type(v):raise ValueError(f'invalid {k}')
-    m['injection']=patch.get('injection','diagonal')
+    for key in ('round_gate','independent_kv'):
+        if key in patch:
+            if type(patch[key])!=bool:raise ValueError(key)
+            m[key]=patch[key]
+    m['injection']=patch.get('injection','diagonal' if m['num_experts'] else 'none')
     if m['injection'] not in ('none','diagonal'):raise ValueError('invalid injection mode')
     m['num_layers']=sum(m[f'huginn_{k}_layers'] for k in ('prelude','recurrent','coda'))
     if m['model_dim']!=m['num_heads']*m['head_dim'] or m['num_heads']%m['num_kv_heads']:
@@ -105,7 +113,9 @@ def plan(p,depth,prompts,decode,experts,reverse,token_ids=None,routes=None,norma
     if len(experts)!=m['num_activated_experts'] or len(set(experts))!=len(experts) or not all(0<=e<m['num_experts'] for e in experts):
         raise ValueError('need top-k distinct in-range expert IDs')
     tokens=sum(prompts)+len(prompts)*decode
-    kv=m['num_layers']*4*k*tokens
+    if not m['num_experts'] and (routes or experts or p.get('ep') or p.get('expert_cycle')):raise ValueError('dense model cannot use routing')
+    if m.get('independent_kv') and p.get('kv_moves'):raise ValueError('KV migration requires physical-layer slots')
+    kv=(m['num_layers']+((depth-1)*m['huginn_recurrent_layers'] if m.get('independent_kv') else 0))*4*k*tokens
     calls=len(prompts)*(decode+1)
     layers=m['num_layers']+(depth-1)*m['huginn_recurrent_layers']
     workload=dict(depth=depth,prompts=prompts,decode=decode,experts=experts,reverse=reverse)
