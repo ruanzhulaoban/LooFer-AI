@@ -415,3 +415,28 @@ index 0000000..f76036b
 +    return base+(bias ? uint64_t(n)*w+uint64_t(e)*b : uint64_t(e)*w);
 +}
 +}
+diff --git a/llm/src/workercore/workercore.cpp b/llm/src/workercore/workercore.cpp
+index ee63ff6..6f3378c 100644
+--- a/llm/src/workercore/workercore.cpp
++++ b/llm/src/workercore/workercore.cpp
+@@ -392,2 +392,10 @@ void WorkerCoreExecutor::poll_buffer_i() {
+ void WorkerCoreExecutor::poll_ctrl_buffer_i() {
++    // A relay can receive return requests before finishing its broadcast.
++    // A sender waits for ACK before sending data. Reserve a pending request
++    // per peer plus host so early requests cannot block the relay's own ACK.
++    // Router FIFOs and ACK/DONE queues retain their transport capacity.
++    auto request_inbox_full = [this]() {
++        return msg_buffer_[MSG_TYPE::REQUEST].size() >=
++               static_cast<size_t>(std::max(MAX_BUFFER_PACKET_SIZE, GRID_SIZE + 1));
++    };
+     while (true) {
+@@ -397,3 +405,3 @@ void WorkerCoreExecutor::poll_ctrl_buffer_i() {
+             // 如果任何一个控制消息类型的 buffer 满了，就设置 busy
+-            if (msg_buffer_[MSG_TYPE::REQUEST].size() >= MAX_BUFFER_PACKET_SIZE ||
++            if (request_inbox_full() ||
+                 msg_buffer_[MSG_TYPE::ACK].size() >= MAX_BUFFER_PACKET_SIZE ||
+@@ -417,3 +425,3 @@ void WorkerCoreExecutor::poll_ctrl_buffer_i() {
+         // 如果任何一个满了，就设置 busy，阻止接收更多消息
+-        if (msg_buffer_[MSG_TYPE::REQUEST].size() >= MAX_BUFFER_PACKET_SIZE ||
++        if (request_inbox_full() ||
+             msg_buffer_[MSG_TYPE::ACK].size() >= MAX_BUFFER_PACKET_SIZE ||
